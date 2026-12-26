@@ -36,6 +36,16 @@ NEW: Chatterbox voice conversion:
       --reference_audio speaker.wav \\
       --input_audio speech.wav \\
       --output outputs/converted.wav
+
+═══════════════════════════════════════════════════════════════════
+NEW: Live voice changer (microphone → virtual mic for Zoom / Meet):
+═══════════════════════════════════════════════════════════════════
+
+  python rtcc_cli.py --list_devices
+  python rtcc_cli.py \\
+      --mode rtvc \\
+      --reference_audio speaker.wav \\
+      --source_audio my_voice.wav
 """
 
 import argparse
@@ -85,6 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Pipeline mode.  "
             "'tts' = text → cloned speech.  "
             "'vc'  = audio → cloned speech (voice conversion).  "
+            "'rtvc' = live microphone → output device (OpenVoice only).  "
             "Auto-detected from --text / --input_audio if omitted."
         ),
     )
@@ -92,15 +103,15 @@ def build_parser() -> argparse.ArgumentParser:
     # ── Required ─────────────────────────────────────────────────────────────
     p.add_argument(
         "--reference_audio",
-        required=True,
+        default=None,
         metavar="PATH",
-        help="Reference .wav file whose voice will be cloned.",
+        help="Reference .wav file whose voice will be cloned (required).",
     )
     p.add_argument(
         "--output",
         default=None,
         metavar="PATH",
-        help="Output .wav file path (optional for rtvc mode).",
+        help="Output .wav file path (not used in rtvc mode).",
     )
 
     # ── Input (text or audio — one required for tts/vc) ──────────────────────
@@ -173,10 +184,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--rt_chunk_ms",
         type=int,
-        default=200,
+        default=400,
         metavar="MS",
-        help="[rtvc mode] Real-time chunk size in ms (default: 200).",
+        help="[rtvc mode] Block size in ms (default: 400). Smaller = less delay, "
+             "more load. Check with benchmark_live.py.",
     )
+    p.add_argument("--list_devices", action="store_true",
+                   help="List audio devices and exit.")
+    p.add_argument("--input_device", default=None, metavar="ID|NAME",
+                   help="[rtvc mode] Microphone (default: system default).")
+    p.add_argument("--output_device", default=None, metavar="ID|NAME",
+                   help="[rtvc mode] Output (default: BlackHole / VB-Cable).")
+    p.add_argument("--source_audio", default=None, metavar="PATH",
+                   help="[rtvc mode] Sample of YOUR voice. If omitted, 10 s are "
+                        "recorded at startup.")
+    p.add_argument("--device", choices=["cpu", "cuda", "mps"], default=None,
+                   help="[OpenVoice] Compute device. Default: cuda or cpu for "
+                        "tts/vc; cuda, mps or cpu for rtvc.")
     p.add_argument(
         "--steps",
         type=int,
@@ -266,6 +290,12 @@ def _validate_paths(args: argparse.Namespace, ckpt: dict[str, str], mode: str) -
     if not os.path.isfile(args.reference_audio):
         errors.append(f"  reference_audio not found  : {args.reference_audio}")
 
+    if mode == "rtvc":
+        # Live mode needs only the converter, not the TTS model.
+        ckpt = {k: v for k, v in ckpt.items() if k.startswith("conv_")}
+        if args.source_audio and not os.path.isfile(args.source_audio):
+            errors.append(f"  source_audio not found     : {args.source_audio}")
+
     if mode == "vc" and args.input_audio and not os.path.isfile(args.input_audio):
         errors.append(f"  input_audio not found      : {args.input_audio}")
 
@@ -300,6 +330,7 @@ def _run_openvoice(args, mode, ckpt):
         conv_config_path=ckpt["conv_config_path"],
         conv_ckpt_path=ckpt["conv_ckpt_path"],
         openvoice_dir=args.openvoice_dir,
+        device=args.device,
     )
     _log(f"Model load time : {time.perf_counter() - t_load:.1f}s")
 
@@ -324,6 +355,71 @@ def _run_openvoice(args, mode, ckpt):
             output_path=args.output,
             play=args.play,
         )
+
+
+def _list_devices() -> None:
+    from live_engine import is_virtual_cable, list_devices
+
+    for kind in ("input", "output"):
+        print(f"\n{kind.title()} devices:")
+        for index, name in list_devices(kind):
+            note = "   <- virtual cable" if is_virtual_cable(name) else ""
+            print(f"  {index:>2}  {name}{note}")
+    print()
+
+
+def _run_live(args, ckpt) -> None:
+    """Microphone → cloned voice → output device, until Ctrl+C."""
+    import live_engine as live
+
+    session = None
+    recorded = None
+    try:
+        # Check devices first: loading the model takes much longer.
+        input_device = live.resolve_device(args.input_device, "input")
+        if args.output_device is not None:
+            output_device = live.resolve_device(args.output_device, "output")
+        else:
+            output_device = live.find_virtual_output()
+            if output_device is None:
+                _abort(live.NO_CABLE_HELP)
+        out_name = dict(live.list_devices("output"))[output_device]
+        _log(f"Microphone      : {dict(live.list_devices('input'))[input_device]}")
+        _log(f"Output          : {out_name}")
+        if not live.is_virtual_cable(out_name):
+            _log("Output is not a virtual cable: Zoom/Meet will not hear it. "
+                 "Use headphones to avoid feedback.")
+
+        converter = live.load_live_converter(
+            args.openvoice_dir, args.device,
+            ckpt["conv_config_path"], ckpt["conv_ckpt_path"])
+        _log(f"Compute device  : {converter.device}")
+
+        source = args.source_audio
+        if source is None:
+            _log("Speak normally for 10 seconds so RTCC can learn your voice …")
+            source = recorded = live.record_voice(input_device)
+
+        session = live.create_session(
+            converter, args.reference_audio, source,
+            input_device, output_device, args.rt_chunk_ms)
+        session.start()
+        _log(f"LIVE. In Zoom/Meet choose '{out_name}' as microphone. Ctrl+C stops.")
+        while session.running:
+            time.sleep(5)
+            s = session.stats()
+            _log(f"delay ~{s['delay_ms']}ms | inference p95 {s['inference_p95_ms']}ms | "
+                 f"dropouts {s['dropouts']} | skipped {s['dropped_ms']}ms")
+        _abort(session.error or "Live session stopped.")
+    except KeyboardInterrupt:
+        _log("Stopping …")
+    except (RuntimeError, ValueError) as exc:
+        _abort(str(exc))
+    finally:
+        if session is not None:
+            session.stop()
+        if recorded is not None:
+            os.remove(recorded)
 
 
 def _run_chatterbox(args, mode):
@@ -360,7 +456,7 @@ def _run_chatterbox(args, mode):
         )
     elif mode == "rtvc":
         _abort(
-            "Chatterbox does not support real-time VC. Use --engine meanvc for rtvc mode.")
+            "Chatterbox does not support real-time VC. Use --engine openvoice for rtvc mode.")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -370,6 +466,12 @@ def _run_chatterbox(args, mode):
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.list_devices:
+        _list_devices()
+        return
+    if args.reference_audio is None:
+        parser.error("the following arguments are required: --reference_audio")
 
     # ── Resolve & validate ───────────────────────────────────────────────────
     mode = _resolve_mode(args)
@@ -418,13 +520,18 @@ def main() -> None:
         _log(f"Input audio     : {args.input_audio}")
     elif mode == "rtvc":
         _log(f"RT chunk size   : {args.rt_chunk_ms}ms")
-    _log(f"Real-time play  : {'yes' if args.play else 'no'}")
+        if args.output:
+            _log("Note: --output is ignored in rtvc mode.")
+    if mode != "rtvc":
+        _log(f"Real-time play  : {'yes' if args.play else 'no'}")
     print()
 
     # ── Dispatch to engine ───────────────────────────────────────────────────
     t_start = time.perf_counter()
 
-    if args.engine == "openvoice":
+    if args.engine == "openvoice" and mode == "rtvc":
+        _run_live(args, ckpt)
+    elif args.engine == "openvoice":
         _run_openvoice(args, mode, ckpt)
     elif args.engine == "chatterbox":
         _run_chatterbox(args, mode)

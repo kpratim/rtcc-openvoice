@@ -116,6 +116,72 @@ pip install sounddevice
 
 If `sounddevice` is not installed and `--play` is passed, RTCC will warn and continue without playback — it will not crash.
 
+### Live Voice Changer
+
+Live mode sends your converted voice to a virtual microphone:
+
+```
+microphone -> RTCC -> BlackHole 2ch -> Zoom / Meet microphone
+```
+
+**1. Install a virtual microphone (once).** On macOS:
+
+```bash
+brew install blackhole-2ch
+```
+
+Reboot if `python rtcc_cli.py --list_devices` does not show it. On Windows, VB-Cable plays the same role (not tested).
+
+**2. Check that your machine is fast enough:**
+
+```bash
+python benchmark_live.py
+```
+
+Use a block size marked `PASS`. On an 8 GB M1, 400 ms passes on `mps`; `cpu` is too slow.
+
+**3. Start it:**
+
+```bash
+python rtcc_cli.py \
+    --mode rtvc \
+    --reference_audio audio/speaker.wav \
+    --source_audio audio/my_voice.wav
+```
+
+`--source_audio` is a clean sample of *your* voice, about 10 seconds. Without it, RTCC records one at startup. Allow microphone access for your terminal when macOS asks. Stop with Ctrl+C. The **Live** tab in `gradio_app.py` does the same with buttons.
+
+**Menu bar app (macOS):** build it once with `./macos/build.sh` (requires Xcode), then open `macos/build/RTCC.app`. Look for the waveform icon in the menu bar.
+
+- The app starts `live_server.py` itself and stops it when you quit.
+- It uses this project folder's `rtcc-venv` and checkpoints. If you move the folder, build again.
+- After a rebuild, macOS may ask for microphone access again.
+- Voices are stored in `~/Library/Application Support/RTCC`; the log is `~/Library/Logs/RTCC.log`.
+- *Make it the Mac's default mic while live* suits call apps set to use the default microphone. Your own microphone is restored when you stop.
+- Only one of the app, the web page and the CLI can be live at a time.
+
+**4. Set up the call app:**
+
+- **Zoom:** Settings > Audio > Microphone > *BlackHole 2ch*
+- **Google Meet:** Settings > Audio > Microphone > *BlackHole 2ch*
+- Keep your headphones as the speaker. Do not select BlackHole there.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--list_devices` | — | List audio devices and exit |
+| `--input_device ID\|NAME` | system default | Microphone |
+| `--output_device ID\|NAME` | BlackHole / VB-Cable | Where the converted voice goes |
+| `--source_audio PATH` | record 10 s | Sample of your own voice |
+| `--rt_chunk_ms MS` | `400` | Block size. Smaller means less delay and more load |
+| `--device` | auto | `mps`, `cuda` or `cpu` |
+
+**Limits**
+
+- Timbre changes; your accent, rhythm and intonation stay.
+- If conversion falls behind, others hear silence. Your unconverted voice is never sent.
+- File conversion adds an OpenVoice watermark. Live output does not, because the watermark needs longer segments than a live block.
+- Only use voices you have permission to use.
+
 ---
 
 ## 2. Architecture
@@ -127,6 +193,9 @@ RTCC wraps OpenVoice through a clean 4-file separation of concerns:
 | `rtcc_cli.py` | CLI entry point — argument parsing, path validation, pipeline dispatch |
 | `voice_cloner.py` | `VoiceCloner` class — orchestrates TTS, SE extraction, tone conversion |
 | `openvoice_loader.py` | Model loader — instantiates `BaseSpeakerTTS` & `ToneColorConverter` |
+| `live_engine.py` | Live mode — streaming conversion, audio devices, buffering |
+| `live_server.py` | Control server for the menu bar app (JSON over a pipe) |
+| `macos/` | Menu bar app |
 | `audio_utils.py` | Audio I/O — load, resample, save WAV files via torchaudio / soundfile |
 
 ### Text → Voice Pipeline
@@ -182,7 +251,7 @@ usage: rtcc_cli [-h]
                 [--tts_config PATH]  [--tts_ckpt PATH]
                 [--conv_config PATH] [--conv_ckpt PATH]
                 [--speaker KEY] [--speed FLOAT] [--language LANG]
-                [--mode tts|vc] [--play] [--chunk_size N] [--warmup]
+                [--mode tts|vc|rtvc] [--play] [--chunk_size N] [--warmup]
 ```
 
 ### Core Arguments
@@ -218,7 +287,7 @@ Available `--speaker` styles: `default`, `whispering`, `shouting`, `excited`, `c
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--mode` | `tts` \| `vc` | auto-detected | Explicit pipeline mode |
+| `--mode` | `tts` \| `vc` \| `rtvc` | auto-detected | Explicit pipeline mode |
 | `--play` | flag | `False` | Stream audio to speakers during generation |
 | `--chunk_size` | int | `15` | Max words per TTS chunk. `0` disables chunking |
 | `--warmup` | flag | `False` | Run a dummy inference pass after loading to pre-heat model caches |
@@ -385,6 +454,10 @@ Warmup adds ~5–30 s of startup cost but can reduce first-chunk latency by 20�
 | Error / Symptom | Fix |
 |-----------------|-----|
 | `ModuleNotFoundError: sounddevice` | Run `pip install sounddevice` |
+| No virtual microphone found | `brew install blackhole-2ch`, then reboot if it is not listed |
+| Live: "The recording is silent" | Allow your terminal in System Settings > Privacy & Security > Microphone |
+| Live: dropouts keep rising | Usually low memory. Close heavy apps and browser tabs first, then try `--rt_chunk_ms 500` or more |
+| Live: others hear an echo | Use headphones |
 | `--play` flag has no effect | `sounddevice` not installed — RTCC warns and skips gracefully |
 | Audio plays out of order | Should not happen — playback queue is strictly ordered (FIFO) |
 | Choppy playback between chunks | Increase `--chunk_size` to reduce inter-chunk gaps |

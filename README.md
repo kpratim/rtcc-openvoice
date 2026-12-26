@@ -11,6 +11,7 @@ RTCC takes a short reference audio sample of any speaker and can:
 
 - **Generate speech from text** in the cloned voice *(Text → Voice)*
 - **Convert any audio recording** into the cloned voice *(Audio → Voice Conversion)*
+- **Change your voice live** in Zoom, Google Meet and other call apps *(Microphone → Virtual Mic)*
 
 Built on **OpenVoice V2** — no server, no web UI, no API. Everything runs locally.
 
@@ -18,7 +19,7 @@ Built on **OpenVoice V2** — no server, no web UI, no API. Everything runs loca
 |---------|--------|
 | Zero-shot cloning | No fine-tuning — just a 3–10 second reference clip |
 | Fully offline | Runs on CPU or a single GPU |
-| Two modes | Text synthesis and audio voice conversion |
+| Three modes | Text synthesis, audio voice conversion, live voice changer |
 | Language | English out of the box |
 | Output | Standard `.wav` file |
 
@@ -63,6 +64,28 @@ python rtcc_cli.py \
     --chunk_size 10
 ```
 
+### Live Voice Changer (Zoom / Google Meet)
+Your microphone is converted in short blocks and sent to a virtual microphone that call apps can select.
+
+```bash
+brew install blackhole-2ch          # once; reboot if it does not appear
+
+python rtcc_cli.py \
+    --mode rtvc \
+    --reference_audio audio/speaker.wav \
+    --source_audio audio/my_voice.wav
+```
+
+Then choose **BlackHole 2ch** as the microphone in Zoom or Meet, and use headphones. Expect a delay of about 1 second on an M1. Only use voices you have permission to use.
+On a Mac there is also a menu bar app, which needs no terminal once built (requires Xcode):
+
+```bash
+./macos/build.sh
+open macos/build/RTCC.app
+```
+
+See [Live Voice Changer](docs/Installation.md#live-voice-changer) for setup, tuning and limits.
+
 ### Optional UI (Gradio)
 A minimal browser interface is available as a developer convenience:
 
@@ -80,7 +103,7 @@ python gradio_app.py
 |----------|-------------|
 | CPU | ~30–120 s per utterance |
 | NVIDIA GPU (CUDA) | ~2–5 s per utterance |
-| Apple Silicon (MPS) | CPU mode used automatically |
+| Apple Silicon (MPS) | Used for live mode; file modes use CPU unless `--device mps` is passed |
 | RAM | 4 GB minimum, 8 GB recommended |
 | Disk | ~2 GB for checkpoints |
 
@@ -95,9 +118,14 @@ RTCC/
 ├── OpenVoice/              # Cloned OpenVoice repo + checkpoints
 ├── rtcc_cli.py             # CLI entry point
 ├── voice_cloner.py         # Core cloning logic
+├── live_engine.py          # Live microphone conversion
+├── live_server.py          # Control server used by the menu bar app
+├── macos/                  # Menu bar app (Swift) and build script
+├── benchmark_live.py       # Checks whether this machine is fast enough for live mode
 ├── openvoice_loader.py     # Model loading helpers
 ├── audio_utils.py          # Audio I/O utilities
 ├── gradio_app.py           # Optional browser UI
+├── tests/
 ├── requirements.txt
 └── README.md
 ```
